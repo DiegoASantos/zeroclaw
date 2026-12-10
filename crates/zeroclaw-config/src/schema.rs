@@ -13316,6 +13316,10 @@ pub struct PostgresStorageConfig {
     pub table: String,
     /// Optional connection timeout in seconds.
     pub connect_timeout_secs: Option<u64>,
+    /// Optional PEM file containing additional PostgreSQL server CA certificates.
+    /// TLS also trusts the bundled Mozilla roots and always verifies the server name.
+    /// The connection URL controls TLS with `sslmode=disable`, `prefer`, or `require`.
+    pub tls_root_cert: Option<String>,
     /// Enable pgvector extension for hybrid vector+keyword recall.
     pub vector_enabled: bool,
     /// Vector dimensions for pgvector embeddings.
@@ -13329,6 +13333,7 @@ impl Default for PostgresStorageConfig {
             schema: default_storage_schema(),
             table: default_storage_table(),
             connect_timeout_secs: None,
+            tls_root_cert: None,
             vector_enabled: false,
             vector_dimensions: default_pgvector_dimensions(),
         }
@@ -30080,6 +30085,21 @@ impl HasPropKind for serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn postgres_tls_root_certificate_round_trips_without_changing_legacy_defaults() {
+        let legacy: PostgresStorageConfig =
+            toml::from_str("db_url = 'postgres://test@localhost/test?sslmode=require'").unwrap();
+        assert!(legacy.tls_root_cert.is_none());
+        let configured = PostgresStorageConfig {
+            tls_root_cert: Some("/etc/zeroclaw/postgres-ca.pem".into()),
+            ..legacy
+        };
+        let serialized = toml::to_string(&configured).unwrap();
+        let restored: PostgresStorageConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.tls_root_cert, configured.tls_root_cert);
+        assert_eq!(restored.db_url, configured.db_url);
+    }
+
     #[::core::prelude::v1::test]
     fn config_application_semantic_changed_paths_detects_unmasked_credentials() {
         let mut previous = Config::default();
