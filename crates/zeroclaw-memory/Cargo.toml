@@ -27,18 +27,31 @@ sha2 = "0.10"
 tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
-memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
+memory-postgres = ["dep:postgres", "dep:rustls", "dep:rustls-pemfile", "dep:tokio-postgres-rustls", "dep:webpki-roots", "zeroclaw-config/memory-postgres", "tokio/rt"]
 
 [dev-dependencies]
 filetime = "0.2"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 toml = "1.0"
+
+# Separate opt-in target: these tests need TLS/plaintext PostgreSQL services and
+# test CA files, while the standard ignored acceptance tests use one plain DB.
+[[test]]
+name = "postgres_tls"
+path = "tests/postgres_tls.rs"
+test = false
+required-features = ["memory-postgres"]
 
 [lints.clippy]
 allow_attributes = "deny"
