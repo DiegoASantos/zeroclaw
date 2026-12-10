@@ -5,15 +5,21 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use postgres::{Client, NoTls, Row};
+use postgres::{Client, Row};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use uuid::Uuid;
 use zeroclaw_api::session_keys::sanitize_session_key;
+use zeroclaw_config::schema::PostgresStorageConfig;
+
+use super::postgres_tls::connect_postgres;
 
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const POSTGRES_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
+const POSTGRES_RECONNECT_TIMEOUT_SECS: u64 = 5;
+const POSTGRES_RECONNECT_COOLDOWN: Duration = Duration::from_secs(1);
 
 struct DropOnThread<T: Send + 'static>(Option<T>);
 
@@ -52,9 +58,99 @@ impl<T: Send + 'static> Drop for DropOnThread<T> {
     }
 }
 
+/// The connection recipe is the canonical identity of this opened backend,
+/// including the target database and connection options. It is parsed once
+/// instead of retaining another copy of the raw, credential-bearing URL.
+/// Reconnection must not select a different store or repeat schema migration.
+struct PostgresConnection {
+    config: postgres::Config,
+    tls_root_cert: Option<PathBuf>,
+    client: Option<Client>,
+    reconnect_after: Option<Instant>,
+}
+
+impl PostgresConnection {
+    fn ready_client(&mut self) -> Result<&mut Client> {
+        if self.client.as_ref().is_some_and(Client::is_closed) {
+            drop(self.client.take());
+        }
+        if self.client.is_none() {
+            if self
+                .reconnect_after
+                .is_some_and(|deadline| Instant::now() < deadline)
+            {
+                anyhow::bail!("PostgreSQL reconnection is cooling down after a failed attempt");
+            }
+
+            // Bound the driver's socket-connect wait even when the original
+            // connection left it unset. This is per address, not a deadline for
+            // DNS, authentication, or the full connection handshake.
+            let mut config = self.config.clone();
+            let timeout = config
+                .get_connect_timeout()
+                .copied()
+                .unwrap_or(Duration::from_secs(POSTGRES_RECONNECT_TIMEOUT_SECS))
+                .min(Duration::from_secs(POSTGRES_CONNECT_TIMEOUT_CAP_SECS));
+            config.connect_timeout(timeout);
+            // Re-read the configured CA file when reconnecting; a cached TLS
+            // configuration could otherwise keep trusting a removed CA.
+            match connect_postgres(&config, self.tls_root_cert.as_deref()) {
+                Ok(client) => {
+                    self.client = Some(client);
+                    self.reconnect_after = None;
+                }
+                Err(error) => {
+                    self.reconnect_after = Some(Instant::now() + POSTGRES_RECONNECT_COOLDOWN);
+                    return Err(error).context("failed to reconnect PostgreSQL memory backend");
+                }
+            }
+        }
+        self.client
+            .as_mut()
+            .context("PostgreSQL memory connection is unavailable")
+    }
+}
+
+fn is_connection_failure(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<postgres::Error>() else {
+        return false;
+    };
+    if error.is_closed()
+        || error.as_db_error().is_some_and(|error| {
+            matches!(
+                error.parsed_severity(),
+                Some(postgres::error::Severity::Fatal | postgres::error::Severity::Panic)
+            ) || error.code().code().starts_with("08") // SQLSTATE connection exceptions
+        })
+    {
+        return true;
+    }
+
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+            )
+        }) {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 pub struct PostgresMemory {
     alias: String,
-    client: DropOnThread<Arc<Mutex<Client>>>,
+    client: DropOnThread<Arc<Mutex<PostgresConnection>>>,
+    operation_gate: Arc<Semaphore>,
     qualified_table: String,
     qualified_agents: String,
 }
@@ -69,6 +165,28 @@ impl PostgresMemory {
         pgvector_enabled: Option<bool>,
         pgvector_dimensions: Option<usize>,
     ) -> Result<Self> {
+        Self::from_storage(
+            alias,
+            &PostgresStorageConfig {
+                db_url: Some(db_url.to_owned()),
+                schema: schema.to_owned(),
+                table: table.to_owned(),
+                connect_timeout_secs,
+                vector_enabled: pgvector_enabled.unwrap_or(false),
+                vector_dimensions: pgvector_dimensions.unwrap_or(1536),
+                ..PostgresStorageConfig::default()
+            },
+        )
+    }
+
+    /// Construct memory from its typed storage configuration, including TLS trust.
+    pub fn from_storage(alias: &str, storage: &PostgresStorageConfig) -> Result<Self> {
+        let db_url = storage
+            .db_url
+            .as_deref()
+            .context("memory backend 'postgres' requires [storage.postgres.<alias>].db_url")?;
+        let schema = &storage.schema;
+        let table = &storage.table;
         validate_identifier(schema, "storage schema")?;
         validate_identifier(table, "storage table")?;
 
@@ -77,15 +195,12 @@ impl PostgresMemory {
         let qualified_table = format!("{schema_ident}.{table_ident}");
         let qualified_agents = format!("{schema_ident}.agents");
 
-        let pgvector = if pgvector_enabled.unwrap_or(false) {
-            Some(pgvector_dimensions.unwrap_or(1536))
-        } else {
-            None
-        };
+        let pgvector = storage.vector_enabled.then_some(storage.vector_dimensions);
 
         let (client, pgvector_ok) = Self::initialize_client(
             db_url.to_string(),
-            connect_timeout_secs,
+            storage.connect_timeout_secs,
+            storage.tls_root_cert.as_ref().map(PathBuf::from),
             schema_ident.clone(),
             qualified_table.clone(),
             pgvector,
@@ -103,6 +218,7 @@ impl PostgresMemory {
         Ok(Self {
             alias: alias.to_string(),
             client: DropOnThread::new(Arc::new(Mutex::new(client))),
+            operation_gate: Arc::new(Semaphore::new(1)),
             qualified_table,
             qualified_agents,
         })
@@ -111,13 +227,14 @@ impl PostgresMemory {
     fn initialize_client(
         db_url: String,
         connect_timeout_secs: Option<u64>,
+        tls_root_cert: Option<PathBuf>,
         schema_ident: String,
         qualified_table: String,
         pgvector: Option<usize>,
-    ) -> Result<(Client, bool)> {
+    ) -> Result<(PostgresConnection, bool)> {
         let init_handle = std::thread::Builder::new()
             .name("postgres-memory-init".to_string())
-            .spawn(move || -> Result<(Client, bool)> {
+            .spawn(move || -> Result<(PostgresConnection, bool)> {
                 let mut config: postgres::Config = db_url
                     .parse()
                     .context("invalid PostgreSQL connection URL")?;
@@ -127,9 +244,7 @@ impl PostgresMemory {
                     config.connect_timeout(Duration::from_secs(bounded));
                 }
 
-                let mut client = config
-                    .connect(NoTls)
-                    .context("failed to connect to PostgreSQL memory backend")?;
+                let mut client = connect_postgres(&config, tls_root_cert.as_deref())?;
 
                 Self::init_schema(&mut client, &schema_ident, &qualified_table)?;
                 zeroclaw_config::schema::v2::migrate_postgres_memory_to_v3(
@@ -146,7 +261,15 @@ impl PostgresMemory {
                     }
                     None => true,
                 };
-                Ok((client, pgvector_ok))
+                Ok((
+                    PostgresConnection {
+                        config,
+                        tls_root_cert,
+                        client: Some(client),
+                        reconnect_after: None,
+                    },
+                    pgvector_ok,
+                ))
             })
             .context("failed to spawn PostgreSQL initializer thread")?;
 
@@ -159,6 +282,43 @@ impl PostgresMemory {
             );
             anyhow::Error::msg("PostgreSQL initializer thread panicked")
         })?
+    }
+
+    /// Recover a previously closed connection before a new operation. The
+    /// operation itself is executed exactly once: a lost response to a write
+    /// does not tell us whether PostgreSQL committed it, so it is never replayed.
+    async fn with_client<F, T>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        // Admit work before creating an OS thread. Keep the permit in that
+        // thread until the real operation ends, even if its caller is cancelled.
+        let permit = self
+            .operation_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .context("PostgreSQL operation gate closed")?;
+
+        // Clone only after admission: cancelling an admission wait must not
+        // drop the last synchronous client on a Tokio runtime thread.
+        let connection = self.client.get().clone();
+        run_on_os_thread(permit, move || {
+            let mut connection = connection.lock();
+            let result = operation(connection.ready_client()?);
+            // A FATAL response can arrive before the synchronous driver's
+            // is_closed flag updates. Discard that client on this OS thread so
+            // the next operation reconnects rather than reusing a doomed socket.
+            // Ordinary SQL errors keep their healthy connection.
+            if result.as_ref().err().is_some_and(is_connection_failure)
+                || connection.client.as_ref().is_some_and(Client::is_closed)
+            {
+                drop(connection.client.take());
+            }
+            result
+        })
+        .await
     }
 
     fn init_schema(client: &mut Client, schema_ident: &str, qualified_table: &str) -> Result<()> {
@@ -304,7 +464,7 @@ impl PostgresMemory {
     }
 }
 
-async fn run_on_os_thread<F, T>(f: F) -> Result<T>
+async fn run_on_os_thread<F, T>(permit: OwnedSemaphorePermit, f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
@@ -315,6 +475,7 @@ where
         .name("postgres-memory-op".to_string())
         .spawn(move || {
             let result = f();
+            drop(permit);
             let _ = tx.send(result);
         })
         .context("failed to spawn PostgreSQL operation thread")?;
@@ -399,7 +560,6 @@ impl Memory for PostgresMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let query = normalize_recent_recall_query(query).trim().to_string();
@@ -407,8 +567,7 @@ impl Memory for PostgresMemory {
         let since_owned = since.map(str::to_string);
         let until_owned = until.map(str::to_string);
 
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Vec<MemoryEntry>> {
             let since_ref = since_owned.as_deref();
             let until_ref = until_owned.as_deref();
 
@@ -451,13 +610,11 @@ impl Memory for PostgresMemory {
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let key = key.to_string();
 
-        run_on_os_thread(move || -> Result<Option<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Option<MemoryEntry>> {
             let stmt = format!(
                 "
                 SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id
@@ -475,14 +632,12 @@ impl Memory for PostgresMemory {
     }
 
     async fn get_for_agent(&self, key: &str, agent_id: &str) -> Result<Option<MemoryEntry>> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let key = key.to_string();
         let agent_id = agent_id.to_string();
 
-        run_on_os_thread(move || -> Result<Option<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Option<MemoryEntry>> {
             let stmt = format!(
                 "
                 SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id
@@ -504,14 +659,12 @@ impl Memory for PostgresMemory {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let category = category.map(Self::category_to_str);
         let sid = session_id.map(str::to_string);
 
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Vec<MemoryEntry>> {
             let stmt = format!(
                 "
                 SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id
@@ -534,12 +687,10 @@ impl Memory for PostgresMemory {
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let key = key.to_string();
 
-        run_on_os_thread(move || -> Result<bool> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<bool> {
             let stmt = format!("DELETE FROM {qualified_table} WHERE key = $1");
             let deleted = client.execute(&stmt, &[&key])?;
             Ok(deleted > 0)
@@ -548,13 +699,11 @@ impl Memory for PostgresMemory {
     }
 
     async fn forget_for_agent(&self, key: &str, agent_id: &str) -> Result<bool> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let key = key.to_string();
         let agent_id = agent_id.to_string();
 
-        run_on_os_thread(move || -> Result<bool> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<bool> {
             let stmt = format!("DELETE FROM {qualified_table} WHERE key = $1 AND agent_id = $2");
             let deleted = client.execute(&stmt, &[&key, &agent_id])?;
             Ok(deleted > 0)
@@ -563,13 +712,11 @@ impl Memory for PostgresMemory {
     }
 
     async fn purge_session_for_agent(&self, session_id: &str, agent_id: &str) -> Result<usize> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let session_id = session_id.to_string();
         let agent_id = agent_id.to_string();
 
-        run_on_os_thread(move || -> Result<usize> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<usize> {
             let stmt =
                 format!("DELETE FROM {qualified_table} WHERE session_id = $1 AND agent_id = $2");
             let deleted = client.execute(&stmt, &[&session_id, &agent_id])?;
@@ -579,13 +726,11 @@ impl Memory for PostgresMemory {
     }
 
     async fn purge_agent(&self, agent_alias: &str) -> Result<usize> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let alias = agent_alias.to_string();
 
-        run_on_os_thread(move || -> Result<usize> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<usize> {
             let stmt = format!(
                 "DELETE FROM {qualified_table} WHERE agent_id = (SELECT id FROM {qualified_agents} WHERE alias = $1)"
             );
@@ -596,13 +741,11 @@ impl Memory for PostgresMemory {
     }
 
     async fn export_agent(&self, agent_alias: &str) -> Result<Vec<MemoryEntry>> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let alias = agent_alias.to_string();
 
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Vec<MemoryEntry>> {
             let stmt = format!(
                 "
                 SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id
@@ -621,14 +764,12 @@ impl Memory for PostgresMemory {
     }
 
     async fn rename_agent(&self, from: &str, to: &str) -> Result<usize> {
-        let client = self.client.get().clone();
         let qualified_agents = self.qualified_agents.clone();
         let qualified_table = self.qualified_table.clone();
         let from = from.to_string();
         let to = to.to_string();
 
-        run_on_os_thread(move || -> Result<usize> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<usize> {
             let mut tx = client.transaction()?;
             let to_rows: i64 = tx
                 .query_one(
@@ -658,12 +799,10 @@ impl Memory for PostgresMemory {
     }
 
     async fn count_agent(&self, agent_alias: &str) -> Result<usize> {
-        let client = self.client.get().clone();
         let qualified_agents = self.qualified_agents.clone();
         let alias = agent_alias.to_string();
 
-        run_on_os_thread(move || -> Result<usize> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<usize> {
             // Mirror `rename_agent`: it moves the `agents` row (alias -> id), so
             // residue is the presence of that alias row (0 or 1), NOT the memory-
             // row count (which would miss an agents-row-only lag).
@@ -676,11 +815,9 @@ impl Memory for PostgresMemory {
     }
 
     async fn count(&self) -> Result<usize> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
 
-        run_on_os_thread(move || -> Result<usize> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<usize> {
             let stmt = format!("SELECT COUNT(*) FROM {qualified_table}");
             let count: i64 = client.query_one(&stmt, &[])?.get(0);
             let count =
@@ -691,10 +828,12 @@ impl Memory for PostgresMemory {
     }
 
     async fn health_check(&self) -> bool {
-        let client = self.client.get().clone();
-        run_on_os_thread(move || Ok(client.lock().simple_query("SELECT 1").is_ok()))
-            .await
-            .unwrap_or(false)
+        self.with_client(|client| {
+            client.simple_query("SELECT 1")?;
+            Ok(())
+        })
+        .await
+        .is_ok()
     }
 
     async fn store_with_agent(
@@ -707,7 +846,6 @@ impl Memory for PostgresMemory {
         _importance: Option<f64>,
         agent_id: Option<&str>,
     ) -> Result<()> {
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let key = key.to_string();
@@ -716,9 +854,8 @@ impl Memory for PostgresMemory {
         let sid = session_id.map(str::to_string);
         let aid = agent_id.map(str::to_string);
 
-        run_on_os_thread(move || -> Result<()> {
+        self.with_client(move |client| -> Result<()> {
             let now = Utc::now();
-            let mut client = client.lock();
             let stmt = format!(
                 "
                 INSERT INTO {qualified_table}
@@ -760,7 +897,6 @@ impl Memory for PostgresMemory {
             return self.recall(query, limit, session_id, since, until).await;
         }
 
-        let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let q = normalize_recent_recall_query(query).trim().to_string();
@@ -769,8 +905,7 @@ impl Memory for PostgresMemory {
         let until_owned = until.map(str::to_string);
         let allowed: Vec<String> = allowed_agent_ids.iter().map(|s| (*s).to_string()).collect();
 
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<Vec<MemoryEntry>> {
             let since_ref = since_owned.as_deref();
             let until_ref = until_owned.as_deref();
 
@@ -816,11 +951,9 @@ impl Memory for PostgresMemory {
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> Result<String> {
-        let client = self.client.get().clone();
         let qualified_agents = self.qualified_agents.clone();
         let alias = alias.to_string();
-        run_on_os_thread(move || -> Result<String> {
-            let mut client = client.lock();
+        self.with_client(move |client| -> Result<String> {
             let candidate = Uuid::new_v4().to_string();
             client.execute(
                 &format!(
@@ -855,10 +988,66 @@ impl ::zeroclaw_api::attribution::Attributable for PostgresMemory {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use postgres::NoTls;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn postgres_test_url() -> String {
         std::env::var("ZEROCLAW_TEST_POSTGRES_URL")
             .expect("set ZEROCLAW_TEST_POSTGRES_URL to run ignored PostgreSQL tests")
+    }
+
+    #[tokio::test]
+    async fn operation_thread_releases_permit_and_preserves_error() {
+        let gate = Arc::new(Semaphore::new(1));
+        let permit = gate.clone().acquire_owned().await.unwrap();
+        let error = run_on_os_thread(permit, || -> Result<()> {
+            anyhow::bail!("sentinel operation error")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "sentinel operation error");
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn operation_thread_releases_permit_after_panic() {
+        let gate = Arc::new(Semaphore::new(1));
+        let permit = gate.clone().acquire_owned().await.unwrap();
+        let error = run_on_os_thread(permit, || -> Result<()> {
+            panic!("sentinel operation panic")
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("terminated unexpectedly"));
+        let permit = tokio::time::timeout(Duration::from_secs(5), gate.clone().acquire_owned())
+            .await
+            .expect("the panicked operation must release its permit")
+            .unwrap();
+        drop(permit);
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_operation_keeps_permit_until_thread_finishes() {
+        let gate = Arc::new(Semaphore::new(1));
+        let permit = gate.clone().acquire_owned().await.unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = zeroclaw_spawn::spawn!(run_on_os_thread(permit, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }));
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(gate.available_permits(), 0);
+        release_tx.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(5), gate.acquire_owned())
+            .await
+            .expect("the completed operation must release its permit")
+            .unwrap();
+        drop(permit);
     }
 
     #[test]
@@ -1018,6 +1207,329 @@ mod tests {
                 quote_identifier(&self.name)
             ));
         }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_memory_recovers_after_terminated_connection() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "reconnect");
+        let mut memory_url = reqwest::Url::parse(&database_url).unwrap();
+        memory_url
+            .query_pairs_mut()
+            .append_pair("application_name", &schema.name);
+        let memory = PostgresMemory::new(
+            "ci",
+            memory_url.as_str(),
+            &schema.name,
+            "memories",
+            Some(5),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(memory.store("before", "persisted", MemoryCategory::Core, Some("session")))
+            .unwrap();
+        let old_pid: i32 = schema
+            .admin
+            .query_one(
+                "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+                &[&schema.name],
+            )
+            .unwrap()
+            .get(0);
+        let terminated: bool = schema
+            .admin
+            .query_one("SELECT pg_terminate_backend($1, 5000)", &[&old_pid])
+            .unwrap()
+            .get(0);
+        assert!(terminated);
+
+        // The synchronous driver may first discover the closed socket while
+        // executing a query. That operation can fail; it is not replayed.
+        let first = runtime.block_on(memory.get("before"));
+        let recovered = first
+            .or_else(|_| runtime.block_on(memory.get("before")))
+            .expect("a subsequent operation must recover the same backend")
+            .unwrap();
+        assert_eq!(recovered.content, "persisted");
+        assert_eq!(recovered.session_id.as_deref(), Some("session"));
+        runtime
+            .block_on(memory.store("after", "recovered", MemoryCategory::Core, None))
+            .unwrap();
+        assert_eq!(runtime.block_on(memory.count()).unwrap(), 2);
+        assert!(runtime.block_on(memory.health_check()));
+        let new_pid: i32 = schema
+            .admin
+            .query_one(
+                "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+                &[&schema.name],
+            )
+            .unwrap()
+            .get(0);
+        assert_ne!(old_pid, new_pid);
+        let terminated: bool = schema
+            .admin
+            .query_one("SELECT pg_terminate_backend($1, 5000)", &[&new_pid])
+            .unwrap()
+            .get(0);
+        assert!(terminated);
+        // Health checks must also invalidate a fatal connection error instead
+        // of swallowing it before the connection manager sees it.
+        let _ = runtime.block_on(memory.health_check());
+        assert_eq!(
+            runtime
+                .block_on(memory.get("after"))
+                .unwrap()
+                .unwrap()
+                .content,
+            "recovered"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_recovery_does_not_repeat_a_failed_write_operation() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "no_replay");
+        let receipts = format!("{}.write_receipts", quote_identifier(&schema.name));
+        schema
+            .admin
+            .batch_execute(&format!(
+                "CREATE TABLE {receipts} (id BIGSERIAL PRIMARY KEY)"
+            ))
+            .unwrap();
+        let memory = PostgresMemory::new(
+            "ci",
+            &database_url,
+            &schema.name,
+            "memories",
+            Some(5),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_operation = calls.clone();
+        let insert = format!("INSERT INTO {receipts} DEFAULT VALUES");
+        let failed = runtime.block_on(memory.with_client(move |client| -> Result<()> {
+            in_operation.fetch_add(1, Ordering::SeqCst);
+            client.execute(&insert, &[])?;
+            // Simulate losing the connection after a write committed but before
+            // the operation could report success to its caller.
+            client.simple_query("SELECT pg_terminate_backend(pg_backend_pid())")?;
+            Ok(())
+        }));
+        assert!(failed.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let count: i64 = runtime
+            .block_on(memory.with_client(move |client| {
+                Ok(client
+                    .query_one(&format!("SELECT COUNT(*) FROM {receipts}"), &[])?
+                    .get(0))
+            }))
+            .unwrap();
+        assert_eq!(count, 1, "a failed operation must never be replayed");
+        assert!(runtime.block_on(memory.health_check()));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_sql_error_preserves_connection_and_next_operation() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "sql_error");
+        let memory = PostgresMemory::new(
+            "ci",
+            &database_url,
+            &schema.name,
+            "memories",
+            Some(5),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let pid = || {
+            runtime
+                .block_on(memory.with_client(|client| {
+                    Ok(client
+                        .query_one("SELECT pg_backend_pid()", &[])?
+                        .get::<_, i32>(0))
+                }))
+                .unwrap()
+        };
+        let before = pid();
+        let error = runtime.block_on(memory.store_with_agent(
+            "invalid",
+            "fixture",
+            MemoryCategory::Core,
+            None,
+            None,
+            None,
+            Some("missing-agent"),
+        ));
+        assert_eq!(
+            error
+                .unwrap_err()
+                .downcast_ref::<postgres::Error>()
+                .unwrap()
+                .code(),
+            Some(&postgres::error::SqlState::FOREIGN_KEY_VIOLATION),
+        );
+        runtime
+            .block_on(memory.store("valid", "fixture", MemoryCategory::Core, None))
+            .unwrap();
+        assert_eq!(pid(), before);
+        assert_eq!(runtime.block_on(memory.count()).unwrap(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_failed_reconnect_cools_down_before_admitting_work() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "cooldown");
+        let memory = PostgresMemory::new(
+            "ci",
+            &database_url,
+            &schema.name,
+            "memories",
+            Some(1),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(
+            runtime
+                .block_on(memory.with_client(|client| {
+                    client.simple_query("SELECT pg_terminate_backend(pg_backend_pid())")?;
+                    Ok(())
+                }))
+                .is_err()
+        );
+
+        // Inject an unavailable target for this handle only, without changing
+        // the PostgreSQL server or another test's connections.
+        let original = {
+            let mut connection = memory.client.get().lock();
+            let original = connection.config.clone();
+            connection
+                .config
+                .dbname(&format!("missing_{}", schema.name));
+            original
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_operation = calls.clone();
+        let error = runtime
+            .block_on(memory.with_client(move |_| {
+                in_operation.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains("failed to reconnect"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        {
+            let mut connection = memory.client.get().lock();
+            assert!(connection.reconnect_after.is_some());
+            connection.config = original;
+            // Keep this assertion independent of test-runner pauses. The
+            // production failure above must have installed a cooldown first.
+            connection.reconnect_after = Some(Instant::now() + Duration::from_secs(30));
+        }
+        assert!(
+            runtime
+                .block_on(memory.count())
+                .unwrap_err()
+                .to_string()
+                .contains("cooling down")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        memory.client.get().lock().reconnect_after = Some(Instant::now());
+        assert_eq!(runtime.block_on(memory.count()).unwrap(), 0);
+        assert!(runtime.block_on(memory.health_check()));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_concurrent_operations_share_one_recovered_connection() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "concurrent_reconnect");
+        let memory = Arc::new(
+            PostgresMemory::new(
+                "ci",
+                &database_url,
+                &schema.name,
+                "memories",
+                Some(5),
+                Some(false),
+                None,
+            )
+            .unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            memory
+                .store("key", "fixture", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let old_pid: i32 = memory
+                .with_client(|client| Ok(client.query_one("SELECT pg_backend_pid()", &[])?.get(0)))
+                .await
+                .unwrap();
+            assert!(
+                memory
+                    .with_client(|client| {
+                        client.simple_query("SELECT pg_terminate_backend(pg_backend_pid())")?;
+                        Ok(())
+                    })
+                    .await
+                    .is_err()
+            );
+            let mut tasks = Vec::new();
+            for _ in 0..16 {
+                let memory = memory.clone();
+                tasks.push(zeroclaw_spawn::spawn!(async move {
+                    assert_eq!(memory.get("key").await?.unwrap().content, "fixture");
+                    memory
+                        .with_client(|client| {
+                            Ok(client
+                                .query_one("SELECT pg_backend_pid()", &[])?
+                                .get::<_, i32>(0))
+                        })
+                        .await
+                }));
+            }
+            let mut recovered_pids = std::collections::HashSet::new();
+            for task in tasks {
+                recovered_pids.insert(task.await.unwrap().unwrap());
+            }
+            assert_eq!(recovered_pids.len(), 1);
+            assert!(!recovered_pids.contains(&old_pid));
+            assert!(memory.health_check().await);
+        });
     }
 
     /// Live regression for the nested-runtime panic in the pgvector-enabled

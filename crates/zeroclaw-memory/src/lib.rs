@@ -31,6 +31,8 @@ pub mod policy;
 pub mod policy_gate;
 #[cfg(feature = "memory-postgres")]
 pub mod postgres;
+#[cfg(feature = "memory-postgres")]
+mod postgres_tls;
 pub mod principal_plane;
 pub mod qdrant;
 pub mod rag;
@@ -85,20 +87,7 @@ use zeroclaw_config::schema::{
 fn build_postgres_memory(
     storage: &PostgresStorageConfig,
 ) -> anyhow::Result<postgres::PostgresMemory> {
-    use postgres::PostgresMemory;
-    let db_url = storage
-        .db_url
-        .as_deref()
-        .context("memory backend 'postgres' requires [storage.postgres.<alias>].db_url")?;
-    PostgresMemory::new(
-        "postgres",
-        db_url,
-        &storage.schema,
-        &storage.table,
-        storage.connect_timeout_secs,
-        Some(storage.vector_enabled),
-        Some(storage.vector_dimensions),
-    )
+    postgres::PostgresMemory::from_storage("postgres", storage)
 }
 
 #[cfg(not(feature = "memory-postgres"))]
