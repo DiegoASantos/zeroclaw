@@ -53,6 +53,36 @@ When a definition or import is feature-gated, compare its `cfg` predicate with e
 
 The PostgreSQL memory job runs all non-ignored `zeroclaw-memory` tests with `memory-postgres` enabled, then runs the crate's ignored tests serially with `ZEROCLAW_TEST_POSTGRES_URL` pointed at its disposable service. To reproduce the database-backed half locally, provide an isolated PostgreSQL database and run `ZEROCLAW_TEST_POSTGRES_URL=postgres://<user>:<password>@127.0.0.1:5432/<database> cargo test --locked -p zeroclaw-memory --features memory-postgres -- --ignored --test-threads=1`. Each acceptance test owns a uniquely named schema and drops only that schema.
 
+The ordinary feature tests also exercise the real PostgreSQL/Rustls handshake
+against an in-process protocol fixture with ephemeral certificates. They cover
+trusted and untrusted chains, hostname verification, and `disable`, `prefer`,
+and `require`, including rejection of plaintext fallback after a certificate
+failure.
+
+The separate `postgres_tls` target is opt-in (`test = false`) because the
+standard CI service is plaintext-only. To exercise the memory factory and
+persistence against real TLS PostgreSQL, provision two disposable databases:
+one with SSL enabled and a test certificate for `localhost`, and one with SSL
+disabled. Set these inputs and run the target explicitly:
+
+- `ZEROCLAW_TEST_POSTGRES_TLS_URL`: TLS service URL with `sslmode=require` and a hostname matching the certificate.
+- `ZEROCLAW_TEST_POSTGRES_TLS_BAD_HOST_URL`: the same service reached with a hostname or IP absent from its certificate, still with `sslmode=require`.
+- `ZEROCLAW_TEST_POSTGRES_PLAIN_URL`: plaintext service URL with `sslmode=disable`.
+- `ZEROCLAW_TEST_POSTGRES_CA_FILE`: PEM CA that signed the TLS server certificate.
+- `ZEROCLAW_TEST_POSTGRES_BAD_CA_FILE`: a different, valid PEM CA.
+
+```sh
+cargo test --locked -p zeroclaw-memory --features memory-postgres --test postgres_tls -- --ignored --test-threads=1
+```
+
+The live test checks `pg_stat_ssl` for the memory connection itself, exercises
+store/get/reopen/delete through the configured backend, rejects the wrong CA
+and hostname, and verifies explicit plaintext compatibility. The same backend
+also recovers after its connection is terminated, keeps TLS on the new
+connection, and reloads the CA file after it is replaced and restored. Missing
+inputs fail the selected test instead of silently skipping it. This live target
+is not covered by the default CI PostgreSQL service.
+
 Required Windows compilation stays automatic without a label, but it checks only code that the commands can compile. On PRs, `scripts/ci/windows_test_scope.py --required-jobs` reuses package-root classification and reverse dependency closure. The root command runs when the affected closure contains `zeroclaw`; the voice-wake command runs when it contains `zeroclaw-channels`. Internal path edges include optional, target-specific, build and dev dependencies conservatively. A standalone ZeroCode-only edit does not run these unrelated commands. Workspace manifests, lockfiles, toolchains, Cargo configuration, workflow/action controls, unknown paths, and missing or malformed evidence select all required Windows jobs. Master pushes and merge-queue builds always run all of them. Linux/macOS compilation remains unconditional.
 
 The service smoke builds `windows_service_smoke_fixture`, which owns its synthetic daemon and argument dispatch. Root CLI changes in `src/main.rs` do not automatically select it. Service source, runtime module wiring, the fixture and smoke script, config/spawn dependencies, and relevant manifest/build controls retain coverage. The task-owner recovery job retains direct control-plane and runtime module-wiring triggers. Package manifests and build scripts select these native jobs when their reverse dependency closure reaches runtime; unrelated gateway or standalone-app manifests do not. The recovery shell entrypoint delegates to the same package selector rather than maintaining a second ownership registry.
