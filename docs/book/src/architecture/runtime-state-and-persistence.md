@@ -89,6 +89,32 @@ that moment, the attempt is logged and not repeated until the next process
 start. Only the SQLite backend tracks run state, and its store is settled
 whenever it exists, whichever backend is configured.
 
+## PostgreSQL memory connection recovery
+
+A PostgreSQL memory handle discards closed connections and connections that
+return fatal server or transport errors, then reconnects before accepting its
+next database operation. Ordinary SQL errors keep their healthy connection.
+The handle reconnects to the same database using the connection options that
+created that handle; changing the
+configured store still requires rebuilding the backend through the normal
+reload lifecycle. Reconnecting does not rerun schema initialization or data
+migrations. Reconnection uses the same TLS mode and reloads the configured CA
+file, so removing a trusted CA also affects subsequent connections.
+
+The operation that discovers a disconnected socket can return an error. It is
+not replayed: if a write lost its response, the client cannot assume whether
+PostgreSQL committed it. Later operations can recover the connection, and
+previously confirmed writes remain subject to PostgreSQL's normal durability
+guarantees.
+
+Operations are admitted one at a time per handle before creating their blocking
+threads. Cancelling a caller does not release admission until the real database
+operation finishes. A failed reconnection starts a one-second cooldown, during
+which new operations return an error instead of opening more connections.
+Recovery uses the configured socket-connect timeout, bounded to 300 seconds,
+or five seconds when none was set. The driver's timeout is per address; it is
+not an end-to-end deadline for DNS, TLS negotiation, authentication, or queries.
+
 ## Session backend migration
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.

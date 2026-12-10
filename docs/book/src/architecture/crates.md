@@ -102,6 +102,39 @@ Conversation memory and retrieval. SQLite is the default backend; PostgreSQL is 
 - Vector retrieval over stored conversations (pgvector when on PostgreSQL)
 - Memory consolidation (summaries, fact extraction)
 
+#### PostgreSQL TLS
+
+The PostgreSQL memory backend uses Rustls with certificate-chain and server-name
+verification whenever it negotiates TLS. The connection URL owns `sslmode`:
+
+| Mode | Behavior |
+| --- | --- |
+| `disable` | Connect without TLS, for an explicitly trusted local environment. |
+| `prefer` (driver default) | Try TLS; allow plaintext only when the server does not support TLS. Certificate or handshake failures remain errors. |
+| `require` | Require TLS and a trusted certificate matching the configured hostname. |
+
+Use `sslmode=require` for remote databases. Unlike libpq's encryption-only
+`require` behavior, ZeroClaw also verifies certificate trust and the hostname.
+The Rust PostgreSQL driver's accepted modes do not include `verify-ca` or
+`verify-full`; those values are rejected rather than silently weakened.
+
+Public certificates use the bundled Mozilla roots. For a private CA, configure
+an additional PEM certificate bundle through the typed storage entry:
+
+```toml
+[storage.postgres.default]
+db_url = "postgres://db_user:REPLACE_ME@db.example.com/zeroclaw?sslmode=require"
+tls_root_cert = "/etc/zeroclaw/postgres-ca.pem"
+```
+
+`tls_root_cert` adds trust anchors; it never disables server-name verification.
+The file must be readable and contain valid certificates. Prefer an absolute
+path; relative paths are resolved against the process working directory.
+Installations using self-signed certificates must supply their CA or explicitly
+select `sslmode=disable` for a trusted plaintext environment. There is no
+certificate-verification bypass. The new transport dependencies remain behind
+`memory-postgres`.
+
 ### `zeroclaw-tool-call-parser`
 
 Model-side tool-call syntax parsing. Handles variations between providers:
